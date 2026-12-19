@@ -1,7 +1,3 @@
-# batch_insert_benchmark.py
-# Бенчмарк пакетной вставки PostgreSQL vs ClickHouse
-# Читает параметры подключения из .env
-
 import os
 import psycopg2
 from psycopg2.extras import execute_values
@@ -15,39 +11,37 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-PG_CONFIG = {
-    "dbname": os.getenv("PG_DBNAME", "retail"),
-    "user": os.getenv("PG_USER", "postgres"),
-    "password": os.getenv("PG_PASSWORD", ""),
-    "host": os.getenv("PG_HOST", "localhost"),
-    "port": os.getenv("PG_PORT", "5432"),
-}
-CH_CONFIG = {
-    "host": os.getenv("CH_HOST", "localhost"),
-    "port": int(os.getenv("CH_PORT", "9000")),
-    "user": os.getenv("CH_USER", "default"),
-    "password": os.getenv("CH_PASSWORD", ""),
-}
+PG = dict(
+    dbname=os.getenv("PG_DBNAME", "retail"),
+    user=os.getenv("PG_USER", "postgres"),
+    password=os.getenv("PG_PASSWORD", ""),
+    host=os.getenv("PG_HOST", "localhost"),
+    port=os.getenv("PG_PORT", "5432"),
+)
+CH = dict(
+    host=os.getenv("CH_HOST", "localhost"),
+    port=int(os.getenv("CH_PORT", "9000")),
+    user=os.getenv("CH_USER", "default"),
+    password=os.getenv("CH_PASSWORD", ""),
+)
 CH_DB = os.getenv("CH_DB", "retail")
 
-print("PostgreSQL vs ClickHouse — Batch Insert Benchmark")
-
-pg_conn = psycopg2.connect(**PG_CONFIG)
+pg_conn = psycopg2.connect(**PG)
 pg_cursor = pg_conn.cursor()
-ch_client = Client(**CH_CONFIG)
+ch_client = Client(**CH)
 
 PG_TABLE = "fact_sales_insert_test"
 CH_TABLE = f"{CH_DB}.fact_sales_insert_test"
 
-INSERT_COLUMNS = (
+COLS = (
     "(sales_sk, sales_id, customer_sk, product_sk, store_sk, "
     "salesperson_sk, campaign_sk, sales_date, total_amount)"
 )
 
-def generate_batch(start_sk: int, n_rows: int):
-    base_date = datetime(2024, 6, 1, 0, 0, 0)
+def make_rows(start_sk, n):
+    base = datetime(2024, 6, 1, 0, 0, 0)
     rows = []
-    for i in range(n_rows):
+    for i in range(n):
         sk = start_sk + i
         rows.append((
             sk,
@@ -57,112 +51,113 @@ def generate_batch(start_sk: int, n_rows: int):
             random.randint(1, 500),
             random.randint(1, 1_000),
             random.randint(1, 50),
-            base_date + timedelta(days=random.randint(0, 210), seconds=random.randint(0, 86_399)),
+            base + timedelta(days=random.randint(0, 210), seconds=random.randint(0, 86_399)),
             round(random.uniform(10.0, 1000.0), 2),
         ))
     return rows
 
-def clear_tables():
-    pg_cursor.execute(f"TRUNCATE TABLE {PG_TABLE};")
+def clear():
+    pg_cursor.execute(f"TRUNCATE TABLE {PG_TABLE}")
     pg_conn.commit()
     ch_client.execute(f"TRUNCATE TABLE {CH_TABLE}")
 
-def pg_batch_insert(rows):
-    sql = f"INSERT INTO {PG_TABLE} {INSERT_COLUMNS} VALUES %s"
-    execute_values(pg_cursor, sql, rows)
+def insert_pg(rows):
+    execute_values(pg_cursor, f"INSERT INTO {PG_TABLE} {COLS} VALUES %s", rows)
     pg_conn.commit()
 
-def ch_batch_insert(rows):
-    sql = f"INSERT INTO {CH_TABLE} {INSERT_COLUMNS} VALUES"
-    ch_client.execute(sql, rows)
+def insert_ch(rows):
+    ch_client.execute(f"INSERT INTO {CH_TABLE} {COLS} VALUES", rows)
 
-BATCH_SCENARIOS = [
-    ("Small_1K",      1_000, "Малый пакет — ожидаем преимущество PostgreSQL (OLTP)"),
-    ("Threshold_2K",  2_000, "Порог — 2K"),
-    ("Threshold_3K",  3_000, "Порог — 3K"),
-    ("Threshold_5K",  5_000, "Пороговый пакет — ожидаем примерное равенство"),
-    ("Threshold_7K",  7_000, "Порог — 7K"),
-    ("Threshold_10K", 10_000, "Порог — 10K"),
-    ("Large_50K",     50_000, "Большой пакет — ожидаем преимущество ClickHouse (OLAP)"),
+SCENARIOS = [
+    ("Small_1K", 1_000, 10),
+    ("Threshold_2K", 2_000, 7),
+    ("Threshold_3K", 3_000, 7),
+    ("Threshold_5K", 5_000, 7),
+    ("Threshold_7K", 7_000, 7),
+    ("Threshold_10K", 10_000, 5),
+    ("Large_50K", 50_000, 3),
 ]
-
-BATCH_RUNS = {
-    "Small_1K": 10,
-    "Threshold_2K": 7,
-    "Threshold_3K": 7,
-    "Threshold_5K": 7,
-    "Threshold_7K": 7,
-    "Threshold_10K": 5,
-    "Large_50K": 3,
-}
 
 results = []
 
-for scenario_name, batch_size, description in BATCH_SCENARIOS:
-    print(f"\nСценарий: {scenario_name} ({batch_size} строк) — {description}")
-    runs = BATCH_RUNS[scenario_name]
-    scenario_times = {"PostgreSQL": [], "ClickHouse": []}
+for name, size, runs in SCENARIOS:
+    print(f"\n{name} ({size} строк)")
 
-    for db_name in ["PostgreSQL", "ClickHouse"]:
-        print(f"  Тестируем {db_name}")
-        clear_tables()
-        warmup_rows = generate_batch(1, batch_size)
-        if db_name == "PostgreSQL":
-            pg_batch_insert(warmup_rows)
+    # ClickHouse первым, PostgreSQL вторым
+    for db in ["ClickHouse", "PostgreSQL"]:
+        # warm-up
+        clear()
+        warm_rows = make_rows(1, size)
+        if db == "PostgreSQL":
+            insert_pg(warm_rows)
         else:
-            ch_batch_insert(warmup_rows)
+            insert_ch(warm_rows)
 
-        for run_idx in range(runs):
-            clear_tables()
-            rows = generate_batch(1, batch_size)
-            start = time.perf_counter()
-            if db_name == "PostgreSQL":
-                pg_batch_insert(rows)
+        times = []
+        for _ in range(runs):
+            clear()
+            rows = make_rows(1, size)
+
+            t0 = time.perf_counter()
+            if db == "PostgreSQL":
+                insert_pg(rows)
             else:
-                ch_batch_insert(rows)
-            end = time.perf_counter()
-            elapsed_ms = (end - start) * 1000
-            scenario_times[db_name].append(elapsed_ms)
-            print(f"    Прогон {run_idx + 1}/{runs}: {elapsed_ms:.2f} мс")
+                insert_ch(rows)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            times.append(elapsed_ms)
 
-        median_ms = statistics.median(scenario_times[db_name])
-        mean_ms = statistics.mean(scenario_times[db_name])
-        std_dev = (statistics.stdev(scenario_times[db_name])
-                   if len(scenario_times[db_name]) > 1 else 0.0)
-        rows_per_sec = batch_size / (median_ms / 1000) if median_ms > 0 else 0
+        # все метрики в одном блоке
+        med = statistics.median(times)
+        avg = statistics.mean(times)
+        sd = statistics.stdev(times) if len(times) > 1 else 0.0
+        rps = size / (med / 1000) if med > 0 else 0
 
-        print(f"    {db_name}: медиана {median_ms:.2f} мс, "
-              f"среднее {mean_ms:.2f} мс +- {std_dev:.2f}, "
-              f"пропускная способность {rows_per_sec:.0f} строк/сек")
+        print(
+            f"-{db}: медиана {med:.2f} мс, "
+            f"среднее {avg:.2f} ± {sd:.2f} мс, "
+            f"{rps:.0f} строк/сек"
+        )
 
         results.append({
             "test_type": "BatchInsert",
-            "query": f"BatchInsert_{scenario_name}",
-            "database": db_name,
-            "batch_size": batch_size,
+            "query": f"BatchInsert_{name}",
+            "database": db,
+            "batch_size": size,
             "runs": runs,
-            "median_ms": median_ms,
-            "mean_ms": mean_ms,
-            "std_dev_ms": std_dev,
-            "rows_per_sec": rows_per_sec,
+            "median_ms": med,
+            "mean_ms": avg,
+            "std_dev_ms": sd,
+            "rows_per_sec": rps,
         })
 
 df = pd.DataFrame(results)
 df.to_csv("batch_insert_results.csv", index=False)
-print("\nРезультаты сохранены в batch_insert_results.csv")
 
-print("\nСводная таблица (медиана, мс):")
-pivot = df.pivot_table(index=["query", "batch_size"], columns="database", values="median_ms")
-if "PostgreSQL" in pivot.columns and "ClickHouse" in pivot.columns:
-    pivot["Ratio (PG/CH)"] = pivot["PostgreSQL"] / pivot["ClickHouse"]
-    pivot["Winner"] = pivot["Ratio (PG/CH)"].apply(
-        lambda x: "ClickHouse" if x > 1 else "PostgreSQL"
+# ОДНА сводная таблица: медиана, строк/сек, отношение и победитель
+summary = df.pivot_table(
+    index=["query", "batch_size"],
+    columns="database",
+    values=["median_ms", "rows_per_sec"],
+    aggfunc="first"
+)
+
+if ("median_ms", "PostgreSQL") in summary.columns and ("median_ms", "ClickHouse") in summary.columns:
+    summary["Ratio (PG/CH)"] = (
+        summary[("median_ms", "PostgreSQL")] / summary[("median_ms", "ClickHouse")]
     )
-    print(pivot.to_string())
+    summary["Winner"] = summary["Ratio (PG/CH)"].apply(
+        lambda r: "ClickHouse" if r > 1 else "PostgreSQL"
+    )
 
-print("\nСводная таблица (строк/сек):")
-pivot_qps = df.pivot_table(index=["query", "batch_size"], columns="database", values="rows_per_sec")
-print(pivot_qps.to_string())
+# Убираем MultiIndex-колонки для красивого вывода
+summary.columns = [
+    f"{metric}_{db}" if db else metric
+    for metric, db in summary.columns
+]
+
+print("\nСводка (одна таблица)")
+print(summary.to_string())
 
 pg_cursor.close()
 pg_conn.close()
+print("\nГотово. Результаты в batch_insert_results.csv")

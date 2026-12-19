@@ -1,118 +1,93 @@
-# benchmark.py
-# PostgreSQL vs ClickHouse — бенчмарк запросов (чтение)
-# Читает параметры подключения из .env
-
 import os
-import psycopg2
-from clickhouse_driver import Client
-import pandas as pd
 import time
 import statistics
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import pandas as pd
 from dotenv import load_dotenv
+import psycopg2
+from clickhouse_driver import Client
 
 load_dotenv()
 
-PG_CONFIG = {
-    "dbname": os.getenv("PG_DBNAME", "retail"),
-    "user": os.getenv("PG_USER", "postgres"),
-    "password": os.getenv("PG_PASSWORD", ""),
-    "host": os.getenv("PG_HOST", "localhost"),
-    "port": os.getenv("PG_PORT", "5432"),
-}
-CH_CONFIG = {
-    "host": os.getenv("CH_HOST", "localhost"),
-    "port": int(os.getenv("CH_PORT", "9000")),
-    "user": os.getenv("CH_USER", "default"),
-    "password": os.getenv("CH_PASSWORD", ""),
-}
+PG = dict(
+    dbname=os.getenv("PG_DBNAME", "retail"),
+    user=os.getenv("PG_USER", "postgres"),
+    password=os.getenv("PG_PASSWORD", ""),
+    host=os.getenv("PG_HOST", "localhost"),
+    port=os.getenv("PG_PORT", "5432"),
+)
+CH = dict(
+    host=os.getenv("CH_HOST", "localhost"),
+    port=int(os.getenv("CH_PORT", "9000")),
+    user=os.getenv("CH_USER", "default"),
+    password=os.getenv("CH_PASSWORD", ""),
+)
 CH_DB = os.getenv("CH_DB", "retail")
 
-pg_conn = psycopg2.connect(**PG_CONFIG)
+pg_conn = psycopg2.connect(**PG)
 pg_cursor = pg_conn.cursor()
-ch_client = Client(**CH_CONFIG)
+ch_client = Client(**CH)
 
-# ------------------------------------------------------------
-# Группа 1: разные типы запросов (Q1–Q7)
-# ------------------------------------------------------------
 QUERY_TYPES = {
-    "Q1_Point_select": {
-        "pg": "select * from fact_sales_normalized where sales_sk = 500000;",
-        "ch": f"select * from {CH_DB}.fact_sales_normalized where sales_sk = 500000;"
-    },
-    "Q2_Simple_Aggregation": {
-        "pg": """select category, sum(total_amount) as revenue from fact_sales_denormalized
-                 group by category order by revenue desc;""",
-        "ch": f"""select category, sum(total_amount) as revenue from {CH_DB}.fact_sales_denormalized 
-                 group by category order by revenue desc;"""
-    },
-    "Q3_Aggregation_With_Filter": {
-        "pg": """select customer_segment, count(*), avg(total_amount) from fact_sales_denormalized 
-                 where sales_date >= '2024-06-01' and sales_date < '2025-01-01' group by customer_segment;""",
-        "ch": f"""select customer_segment, count(), avg(total_amount) from {CH_DB}.fact_sales_denormalized 
-                 where sales_date >= '2024-06-01' and sales_date < '2025-01-01' group by customer_segment;"""
-    },
-    "Q4_count_All": {
-        "pg": "select count(*) from fact_sales_denormalized;",
-        "ch": f"select count() from {CH_DB}.fact_sales_denormalized;"
-    },
-    "Q5_Simple_join": {
-        "pg": """select c.customer_segment, count(f.sales_sk) as orders from fact_sales_normalized f 
-                 join dim_customers c on f.customer_sk = c.customer_sk group by c.customer_segment;""",
-        "ch": f"""select c.customer_segment, count(f.sales_sk) as orders from {CH_DB}.fact_sales_normalized f 
-                 join {CH_DB}.dim_customers c on f.customer_sk = c.customer_sk group by c.customer_segment;"""
-    },
-    "Q6_Complex_join": {
-        "pg": """select c.customer_segment, p.category, s.store_type, sum(f.total_amount) from fact_sales_normalized f 
-                 join dim_customers c on f.customer_sk = c.customer_sk join dim_products p on f.product_sk = p.product_sk 
-                 join dim_stores s on f.store_sk = s.store_sk group by c.customer_segment, p.category, s.store_type 
-                 order by sum(f.total_amount) desc limit 20;""",
-        "ch": f"""select c.customer_segment, p.category, s.store_type, sum(f.total_amount) from {CH_DB}.fact_sales_normalized f 
-                 join {CH_DB}.dim_customers c on f.customer_sk = c.customer_sk join {CH_DB}.dim_products p on f.product_sk = p.product_sk 
-                 join {CH_DB}.dim_stores s on f.store_sk = s.store_sk group by c.customer_segment, p.category, s.store_type 
-                 order by sum(f.total_amount) desc limit 20;"""
-    },
-    "Q7_Window_Function": {
-        "pg": """select campaign_sk, sum(total_amount), dense_rank() over (order by sum(total_amount) desc) as rank 
-                 from fact_sales_normalized where sales_date >= '2024-09-01' and sales_date < '2025-01-01' group by campaign_sk;""",
-        "ch": f"""select campaign_sk, sum(total_amount), dense_rank() over (order by sum(total_amount) desc) as campaign_rank 
-                 from {CH_DB}.fact_sales_normalized where sales_date >= '2024-09-01' and sales_date < '2025-01-01' group by campaign_sk order by campaign_rank;"""
-    },
+    "Q1_Point_select": (
+        "select * from fact_sales_normalized where sales_sk = 500000",
+        f"select * from {CH_DB}.fact_sales_normalized where sales_sk = 500000"
+    ),
+    "Q2_Simple_Aggregation": (
+        "select category, sum(total_amount) as revenue from fact_sales_denormalized group by category order by revenue desc",
+        f"select category, sum(total_amount) as revenue from {CH_DB}.fact_sales_denormalized group by category order by revenue desc"
+    ),
+    "Q3_Aggregation_With_Filter": (
+        "select customer_segment, count(*), avg(total_amount) from fact_sales_denormalized where sales_date >= '2024-06-01' and sales_date < '2025-01-01' group by customer_segment",
+        f"select customer_segment, count(), avg(total_amount) from {CH_DB}.fact_sales_denormalized where sales_date >= '2024-06-01' and sales_date < '2025-01-01' group by customer_segment"
+    ),
+    "Q4_count_All": (
+        "select count(*) from fact_sales_denormalized",
+        f"select count() from {CH_DB}.fact_sales_denormalized"
+    ),
+    "Q5_Simple_join": (
+        "select c.customer_segment, count(f.sales_sk) as orders from fact_sales_normalized f join dim_customers c on f.customer_sk = c.customer_sk group by c.customer_segment",
+        f"select c.customer_segment, count(f.sales_sk) as orders from {CH_DB}.fact_sales_normalized f join {CH_DB}.dim_customers c on f.customer_sk = c.customer_sk group by c.customer_segment"
+    ),
+    "Q6_Complex_join": (
+        "select c.customer_segment, p.category, s.store_type, sum(f.total_amount) from fact_sales_normalized f join dim_customers c on f.customer_sk = c.customer_sk join dim_products p on f.product_sk = p.product_sk join dim_stores s on f.store_sk = s.store_sk group by c.customer_segment, p.category, s.store_type order by sum(f.total_amount) desc limit 20",
+        f"select c.customer_segment, p.category, s.store_type, sum(f.total_amount) from {CH_DB}.fact_sales_normalized f join {CH_DB}.dim_customers c on f.customer_sk = c.customer_sk join {CH_DB}.dim_products p on f.product_sk = p.product_sk join {CH_DB}.dim_stores s on f.store_sk = s.store_sk group by c.customer_segment, p.category, s.store_type order by sum(f.total_amount) desc limit 20"
+    ),
+    "Q7_Window_Function": (
+        "select campaign_sk, sum(total_amount), dense_rank() over (order by sum(total_amount) desc) as rank from fact_sales_normalized where sales_date >= '2024-09-01' and sales_date < '2025-01-01' group by campaign_sk",
+        f"select campaign_sk, sum(total_amount), dense_rank() over (order by sum(total_amount) desc) as campaign_rank from {CH_DB}.fact_sales_normalized where sales_date >= '2024-09-01' and sales_date < '2025-01-01' group by campaign_sk order by campaign_rank"
+    ),
 }
 
-# ------------------------------------------------------------
-# Группа 2: масштабирование
-#   S* — агрегация, R* — range scan всех колонок
-# ------------------------------------------------------------
 SCALE_QUERIES = {
-    "S1_Scale_10K": {
-        "pg": "select category, sum(total_amount) from fact_sales_denormalized where sales_sk <= 10000 group by category;",
-        "ch": f"select category, sum(total_amount) from {CH_DB}.fact_sales_denormalized where sales_sk <= 10000 group by category;"
-    },
-    "S2_Scale_100K": {
-        "pg": "select category, sum(total_amount) from fact_sales_denormalized where sales_sk <= 100000 group by category;",
-        "ch": f"select category, sum(total_amount) from {CH_DB}.fact_sales_denormalized where sales_sk <= 100000 group by category;"
-    },
-    "S3_Scale_500K": {
-        "pg": "select category, sum(total_amount) from fact_sales_denormalized where sales_sk <= 500000 group by category;",
-        "ch": f"select category, sum(total_amount) from {CH_DB}.fact_sales_denormalized where sales_sk <= 500000 group by category;"
-    },
-    "S4_Scale_1M": {
-        "pg": "select category, sum(total_amount) from fact_sales_denormalized group by category;",
-        "ch": f"select category, sum(total_amount) from {CH_DB}.fact_sales_denormalized group by category;"
-    },
-    "R1_RangeScan_10K": {
-        "pg": "select * from fact_sales_normalized where sales_sk <= 10000;",
-        "ch": f"select * from {CH_DB}.fact_sales_normalized where sales_sk <= 10000;"
-    },
-    "R2_RangeScan_100K": {
-        "pg": "select * from fact_sales_normalized where sales_sk <= 100000;",
-        "ch": f"select * from {CH_DB}.fact_sales_normalized where sales_sk <= 100000;"
-    },
-    "R3_RangeScan_500K": {
-        "pg": "select * from fact_sales_normalized where sales_sk <= 500000;",
-        "ch": f"select * from {CH_DB}.fact_sales_normalized where sales_sk <= 500000;"
-    },
+    "S1_Scale_10K": (
+        "select category, sum(total_amount) from fact_sales_denormalized where sales_sk <= 10000 group by category",
+        f"select category, sum(total_amount) from {CH_DB}.fact_sales_denormalized where sales_sk <= 10000 group by category"
+    ),
+    "S2_Scale_100K": (
+        "select category, sum(total_amount) from fact_sales_denormalized where sales_sk <= 100000 group by category",
+        f"select category, sum(total_amount) from {CH_DB}.fact_sales_denormalized where sales_sk <= 100000 group by category"
+    ),
+    "S3_Scale_500K": (
+        "select category, sum(total_amount) from fact_sales_denormalized where sales_sk <= 500000 group by category",
+        f"select category, sum(total_amount) from {CH_DB}.fact_sales_denormalized where sales_sk <= 500000 group by category"
+    ),
+    "S4_Scale_1M": (
+        "select category, sum(total_amount) from fact_sales_denormalized group by category",
+        f"select category, sum(total_amount) from {CH_DB}.fact_sales_denormalized group by category"
+    ),
+    "R1_RangeScan_10K": (
+        "select * from fact_sales_normalized where sales_sk <= 10000",
+        f"select * from {CH_DB}.fact_sales_normalized where sales_sk <= 10000"
+    ),
+    "R2_RangeScan_100K": (
+        "select * from fact_sales_normalized where sales_sk <= 100000",
+        f"select * from {CH_DB}.fact_sales_normalized where sales_sk <= 100000"
+    ),
+    "R3_RangeScan_500K": (
+        "select * from fact_sales_normalized where sales_sk <= 500000",
+        f"select * from {CH_DB}.fact_sales_normalized where sales_sk <= 500000"
+    ),
 }
 
 NUM_RUNS = 20
@@ -120,125 +95,157 @@ WARMUP_RUNS = 2
 NUM_THREADS = 5
 PARALLEL_RUNS = 5
 
-def run_sequential(query_name, query_pair):
-    for db_name, query in [("PostgreSQL", query_pair["pg"]), ("ClickHouse", query_pair["ch"])]:
-        print(f"  {db_name}")
-        times = []
-        for _ in range(WARMUP_RUNS):
-            if db_name == "PostgreSQL":
-                pg_cursor.execute(query); pg_cursor.fetchall()
-            else:
-                ch_client.execute(query)
-        for _ in range(NUM_RUNS):
-            start = time.perf_counter()
-            if db_name == "PostgreSQL":
-                pg_cursor.execute(query); pg_cursor.fetchall()
-            else:
-                ch_client.execute(query)
-            times.append((time.perf_counter() - start) * 1000)
+results = []
+RES = []
 
-        median_time = statistics.median(times)
-        mean_time = statistics.mean(times)
-        std_dev = statistics.stdev(times)
-        print(f"    медиана {median_time:.2f} мс | среднее {mean_time:.2f} ± {std_dev:.2f}")
+def posl_pg(query):
+    for _ in range(WARMUP_RUNS):
+        pg_cursor.execute(query)
+        pg_cursor.fetchall()
 
-        results.append({
-            "test_type": "Sequential",
-            "query": query_name,
-            "database": db_name,
-            "median_ms": median_time,
-            "mean_ms": mean_time,
-            "std_dev_ms": std_dev,
-            "threads": 1,
-            "throughput_qps": 1000 / median_time if median_time > 0 else 0
-        })
-
-def run_pg_query(query, run_id):
-    conn = psycopg2.connect(**PG_CONFIG)
-    cursor = conn.cursor()
     times = []
-    for _ in range(PARALLEL_RUNS):
-        start = time.perf_counter()
-        cursor.execute(query); cursor.fetchall()
-        times.append((time.perf_counter() - start) * 1000)
-    cursor.close(); conn.close()
+    for _ in range(NUM_RUNS):
+        t0 = time.perf_counter()
+        pg_cursor.execute(query)
+        pg_cursor.fetchall()
+        times.append((time.perf_counter() - t0) * 1000)
     return times
 
-def run_ch_query(query, run_id):
-    client = Client(**CH_CONFIG)
+def posl_ch(query):
+    for _ in range(WARMUP_RUNS):
+        ch_client.execute(query)
+
     times = []
+    for _ in range(NUM_RUNS):
+        t0 = time.perf_counter()
+        ch_client.execute(query)
+        times.append((time.perf_counter() - t0) * 1000)
+    return times
+
+def parallel_pg(query, result_list):
+    """Один поток: выполняет запрос PARALLEL_RUNS раз и пишет времена в result_list."""
+    conn = psycopg2.connect(**PG)
+    cur = conn.cursor()
     for _ in range(PARALLEL_RUNS):
-        start = time.perf_counter()
+        t0 = time.perf_counter()
+        cur.execute(query)
+        cur.fetchall()
+        result_list.append((time.perf_counter() - t0) * 1000)
+    cur.close()
+    conn.close()
+
+def parallel_ch(query, result_list):
+    client = Client(**CH)
+
+    for _ in range(PARALLEL_RUNS):
+        t0 = time.perf_counter()
         client.execute(query)
-        times.append((time.perf_counter() - start) * 1000)
-    return times
+        result_list.append((time.perf_counter() - t0) * 1000)
 
-def run_parallel(query_name, query_pair):
-    for db_name, query in [("PostgreSQL", query_pair["pg"]), ("ClickHouse", query_pair["ch"])]:
-        print(f"  {db_name} ({NUM_THREADS} потоков)")
-        all_times = []
-        start_total = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=NUM_THREADS) as executor:
-            if db_name == "PostgreSQL":
-                futures = [executor.submit(run_pg_query, query, i) for i in range(NUM_THREADS)]
-            else:
-                futures = [executor.submit(run_ch_query, query, i) for i in range(NUM_THREADS)]
-            for future in as_completed(futures):
-                all_times.extend(future.result())
-        total_time_ms = (time.perf_counter() - start_total) * 1000
-        median_time = statistics.median(all_times)
-        mean_time = statistics.mean(all_times)
-        std_dev = statistics.stdev(all_times)
-        throughput = (NUM_THREADS * PARALLEL_RUNS) / (total_time_ms / 1000)
-        print(f"    медиана {median_time:.2f} мс | общее {total_time_ms:.0f} мс | {throughput:.1f} запр/с")
-        results.append({
-            "test_type": "Parallel",
-            "query": query_name,
-            "database": db_name,
-            "median_ms": median_time,
-            "mean_ms": mean_time,
-            "std_dev_ms": std_dev,
-            "threads": NUM_THREADS,
-            "throughput_qps": throughput,
-            "total_time_ms": total_time_ms
-        })
+def run_parallel_pg(query):
+    all_times = []
+    threads = []
+    for _ in range(NUM_THREADS):
+        t = threading.Thread(target=parallel_pg, args=(query, all_times))
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    return all_times
 
-def print_summary(title, test_type):
-    print(f"\n{'-' * 70}")
-    print(f"СВОДКА: {title} ({test_type})")
-    print(f"{'-' * 70}")
-    subset = df[df['test_type'] == test_type]
-    if subset.empty:
+def run_parallel_ch(query):
+    all_times = []
+    threads = []
+    for _ in range(NUM_THREADS):
+        t = threading.Thread(target=parallel_ch, args=(query, all_times))
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    return all_times
+
+def save(title, test_type):
+    df = pd.DataFrame(results)
+    pd.DataFrame(RES).to_csv("results.csv", index=False)
+
+    print(f"\nСводка: {title} / {test_type}")
+    part = df[df["test_type"] == test_type]
+    if part.empty:
         print("  нет данных")
         return
-    pivot = subset.pivot_table(index=['query', 'threads'], columns='database', values='median_ms')
-    if 'PostgreSQL' in pivot.columns and 'ClickHouse' in pivot.columns:
-        pivot['Ratio (PG/CH)'] = pivot['PostgreSQL'] / pivot['ClickHouse']
-        pivot['Winner'] = pivot['Ratio (PG/CH)'].apply(lambda x: 'ClickHouse' if x > 1 else 'PostgreSQL')
+
+    pivot = part.pivot_table(index="query", columns="database", values="median_ms")
+    if "PostgreSQL" in pivot.columns and "ClickHouse" in pivot.columns:
+        pivot["Ratio (PG/CH)"] = pivot["PostgreSQL"] / pivot["ClickHouse"]
+        winners = []
+        for r in pivot["Ratio (PG/CH)"]:
+            if r > 1:
+                winners.append("ClickHouse")
+            else:
+                winners.append("PostgreSQL")
+        pivot["Winner"] = winners
         print(pivot.to_string())
 
-results = []
+for title, queries in [("ТИПЫ ЗАПРОСОВ", QUERY_TYPES), ("МАСШТАБИРОВАНИЕ", SCALE_QUERIES)]:
+    results = []
+    print("\nБЛОК:", title)
 
-for block_title, query_dict in [("ТИПЫ ЗАПРОСОВ (Q1–Q7)", QUERY_TYPES),
-                                 ("МАСШТАБИРОВАНИЕ (S1–S4, R1–R3)", SCALE_QUERIES)]:
-    print(f"\n{'=' * 70}")
-    print(f"БЛОК: {block_title}")
-    print(f"{'=' * 70}")
-    print("\nТЕСТ 1: Последовательное выполнение")
-    for query_name, query_pair in query_dict.items():
-        print(f"\n {query_name}")
-        run_sequential(query_name, query_pair)
-    df = pd.DataFrame(results)
-    df.to_csv("results.csv", index=False)
-    print_summary(block_title, "Sequential")
+    print("\nТЕСТ 1: последовательно")
+    for q, (pg_sql, ch_sql) in queries.items():
+        print(f"\n{q}:")
 
-    print(f"\nТЕСТ 2: Параллельное выполнение ({NUM_THREADS} потоков)")
-    for query_name, query_pair in query_dict.items():
-        print(f"\n {query_name}")
-        run_parallel(query_name, query_pair)
-    df = pd.DataFrame(results)
-    df.to_csv("results.csv", index=False)
-    print_summary(block_title, "Parallel")
+        pg_times = posl_pg(pg_sql)
+        ch_times = posl_ch(ch_sql)
+
+        for db_name, times in [("PostgreSQL", pg_times), ("ClickHouse", ch_times)]:
+            med = statistics.median(times)
+            avg = statistics.mean(times)
+            sd = statistics.stdev(times)
+            print(f"-{db_name}: медиана {med:.2f} мс, среднее {avg:.2f} ± {sd:.2f}")
+
+            row = {
+                "test_type": "Sequential",
+                "query": q,
+                "database": db_name,
+                "median_ms": med,
+                "mean_ms": avg,
+                "std_dev_ms": sd,
+                "threads": 1,
+                "throughput_qps": 1000 / med if med > 0 else 0,
+            }
+            results.append(row)
+            RES.append(row)
+
+    save(title, "Sequential")
+
+    print(f"\nТЕСТ 2: параллельно ({NUM_THREADS} потоков)")
+    for q, (pg_sql, ch_sql) in queries.items():
+        print(f"\n{q}:")
+
+        pg_all = run_parallel_pg(pg_sql)
+        ch_all = run_parallel_ch(ch_sql)
+
+        for db_name, times in [("PostgreSQL", pg_all), ("ClickHouse", ch_all)]:
+            med = statistics.median(times)
+            avg = statistics.mean(times)
+            sd = statistics.stdev(times)
+            print(f"-{db_name}: медиана {med:.2f} мс, среднее {avg:.2f} ± {sd:.2f}")
+
+            row = {
+                "test_type": "Parallel",
+                "query": q,
+                "database": db_name,
+                "median_ms": med,
+                "mean_ms": avg,
+                "std_dev_ms": sd,
+                "threads": NUM_THREADS,
+                "throughput_qps": 0,
+            }
+            results.append(row)
+            RES.append(row)
+
+    save(title, "Parallel")
 
 pg_cursor.close()
 pg_conn.close()
+print("\nГотово. Результаты в results.csv")

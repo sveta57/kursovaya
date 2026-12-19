@@ -1,7 +1,3 @@
-# visualize_batch_insert.py
-# Визуализация результатов пакетной вставки PostgreSQL vs ClickHouse.
-# Читает batch_insert_results.csv (создаётся batch_insert_benchmark.py).
-
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -10,37 +6,38 @@ CSV_PATH = "batch_insert_results.csv"
 
 print("Визуализация результатов пакетной вставки")
 
-# ------------------------------------------------------------
-# Загрузка и подготовка данных
-# ------------------------------------------------------------
 df = pd.read_csv(CSV_PATH)
 
-# Оставляем только строки BatchInsert (на случай, если в CSV попали другие тесты)
 df = df[df["test_type"] == "BatchInsert"].copy()
+
+if df.empty:
+    raise SystemExit("В CSV нет строк с test_type == 'BatchInsert'")
 
 pivot_ms = df.pivot_table(
     index="batch_size",
     columns="database",
-    values="median_ms"
+    values="median_ms",
+    aggfunc="median"
 ).sort_index()
 
 pivot_qps = df.pivot_table(
     index="batch_size",
     columns="database",
-    values="rows_per_sec"
+    values="rows_per_sec",
+    aggfunc="median"
 ).sort_index()
+
+for col in ("PostgreSQL", "ClickHouse"):
+    if col not in pivot_ms.columns:
+        raise SystemExit(f"В CSV нет данных для {col}")
 
 sizes = pivot_ms.index.values.astype(float)
 pg_ms = pivot_ms["PostgreSQL"].values
 ch_ms = pivot_ms["ClickHouse"].values
 
-# Отношение PG/CH: >1 → CH быстрее, <1 → PG быстрее
 ratio = pg_ms / ch_ms
 winner = np.where(ratio > 1, "ClickHouse", "PostgreSQL")
 
-# ------------------------------------------------------------
-# График 1: во сколько раз (лог-шкала X)
-# ------------------------------------------------------------
 fig, ax = plt.subplots(figsize=(10, 6))
 
 ax.axhline(1.0, color="black", linestyle="--", linewidth=1, label="Равенство (Y = 1)")
@@ -68,9 +65,6 @@ plt.tight_layout()
 plt.savefig("batch_insert_ratio.png", dpi=150)
 plt.show()
 
-# ------------------------------------------------------------
-# График 2: парные столбики (медиана, мс) — лог-шкала Y
-# ------------------------------------------------------------
 fig2, ax2 = plt.subplots(figsize=(11, 6))
 
 x = np.arange(len(sizes))
@@ -98,9 +92,6 @@ plt.tight_layout()
 plt.savefig("batch_insert_bars.png", dpi=150)
 plt.show()
 
-# ------------------------------------------------------------
-# Сводка в консоль
-# ------------------------------------------------------------
 summary = pivot_ms.copy()
 summary["Ratio (PG/CH)"] = ratio
 summary["Winner"] = winner
